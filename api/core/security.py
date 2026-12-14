@@ -12,9 +12,10 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -41,6 +42,7 @@ class CurrentUser:
     firebase_uid: str
     email: str | None
     role: UserRole
+    full_name: str | None = None
 
     @property
     def is_admin(self) -> bool:
@@ -59,17 +61,59 @@ def _get_firebase_app() -> Any:
                 "Firebase is not configured (FIREBASE_PROJECT_ID is empty)",
                 code="AUTH_NOT_CONFIGURED",
             )
-        # Uses GOOGLE_APPLICATION_CREDENTIALS if set. Verifying tokens only needs the project id.
+        # Checking login tokens only needs the project id. Changing users (verify email,
+        # new password, delete account) also needs the service account, so load the file
+        # named in .env directly - .env values are NOT in the process environment when
+        # you run uvicorn yourself, so firebase-admin would not find it on its own.
+        cred = None
+        key_path = Path(settings.GOOGLE_APPLICATION_CREDENTIALS)
+        if settings.GOOGLE_APPLICATION_CREDENTIALS and key_path.is_file():
+            from firebase_admin import credentials
+
+            cred = credentials.Certificate(str(key_path))
+        elif settings.GOOGLE_APPLICATION_CREDENTIALS:
+            logger.warning(
+                "GOOGLE_APPLICATION_CREDENTIALS file not found (%s): logins work, but "
+                "verifying emails / resetting passwords / deleting accounts will fail",
+                settings.GOOGLE_APPLICATION_CREDENTIALS,
+            )
         _firebase_app = firebase_admin.initialize_app(
-            options={"projectId": settings.FIREBASE_PROJECT_ID}, name="brainbox-api"
+            cred, options={"projectId": settings.FIREBASE_PROJECT_ID}, name="brainbox-api"
         )
     return _firebase_app
 
 
+# --- Dev login (for testing in /docs without Firebase). OFF unless ALL of these are true:
+#   1. DEV_LOGIN_ENABLED=true in .env     2. ENVIRONMENT=dev     3. the request comes from
+#   this computer (127.0.0.1 / ::1). Then "Bearer dev-token" = a test student and
+#   "Bearer dev-admin" = a test admin. api/main.py refuses to start with it on outside dev.
+DEV_CLAIMS: dict[str, dict[str, Any]] = {
+    "dev-token": {"uid": "dev-student", "email": "student@dev.local", "name": "Dev Student"},
+    "dev-admin": {"uid": "dev-admin", "email": "admin@dev.local", "name": "Dev Admin"},
+}
+DEV_ROLES = {"dev-student": UserRole.STUDENT, "dev-admin": UserRole.ADMIN}
+LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def dev_login_allowed(request: Request) -> bool:
+    """True only when the dev login is switched on, in dev, for a request from this computer."""
+    settings = get_settings()
+    client = request.client.host if request.client else ""
+    return settings.DEV_LOGIN_ENABLED and settings.ENVIRONMENT == "dev" and client in LOCAL_HOSTS
+
+
 async def get_firebase_claims(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> dict[str, Any]:
     """Verify the Firebase ID token and return its claims (uid, email, ...)."""
+    token = credentials.credentials if credentials else None
+    # No token -> always 401 (no automatic login, not even for /docs): in /docs type
+    # "dev-token" or "dev-admin" in Authorize instead.
+    if token in DEV_CLAIMS and dev_login_allowed(request):
+        # "dev_login" marks claims that did NOT come from Firebase (see get_current_user).
+        return {**DEV_CLAIMS[token], "dev_login": True}
+
     if credentials is None or not credentials.credentials:
         raise UnauthorizedError("Missing bearer token")
 
@@ -94,6 +138,20 @@ async def get_current_user(claims: FirebaseClaimsDep, session: SessionDep) -> Cu
     """Return the registered, active user for this token."""
     result = await session.execute(select(User).where(User.firebase_uid == claims["uid"]))
     user = result.scalar_one_or_none()
+
+    # Dev login only: create the test student / admin the first time they are used.
+    if user is None and claims.get("dev_login") and claims["uid"] in DEV_ROLES:
+        user = User(
+            firebase_uid=claims["uid"],
+            email=claims["email"],
+            display_name=claims["name"],
+            role=DEV_ROLES[claims["uid"]],
+            email_verified=True,
+            is_active=True,
+        )
+        session.add(user)
+        await session.commit()
+
     if user is None:
         raise UnauthorizedError(
             "User is not registered. Call POST /api/v1/auth/register first.",
@@ -101,7 +159,13 @@ async def get_current_user(claims: FirebaseClaimsDep, session: SessionDep) -> Cu
         )
     if not user.is_active:
         raise ForbiddenError("This account is disabled", code="USER_DISABLED")
-    return CurrentUser(id=user.id, firebase_uid=user.firebase_uid, email=user.email, role=user.role)
+    return CurrentUser(
+        id=user.id,
+        firebase_uid=user.firebase_uid,
+        email=user.email,
+        role=user.role,
+        full_name=user.display_name,
+    )
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]

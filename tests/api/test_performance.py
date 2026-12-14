@@ -1,12 +1,15 @@
 """Tests for the performance module: topic-wise MCQ scores, weak topics, feedback.
 Owner: Keshomigha."""
 
+import random
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import delete, select
 
+from api.core import clock
 from api.modules.exams.service import GradingQuestion, evaluate_paper
 from api.modules.performance import repository, service
 from api.modules.performance.grading import (
@@ -17,23 +20,23 @@ from api.modules.performance.grading import (
 )
 from api.modules.performance.repository import AnswerRow
 from api.modules.performance.schemas import MisconceptionOut, ResourceOut
-from tests.api.test_exams import FakeAIClient, _app_with, exam_data  # noqa: F401 (fixture)
+from api.modules.syllabus import service as syllabus_service
+from api.modules.syllabus.schemas import UnitOut
+from shared.db.models import (
+    Attempt,
+    MCQOption,
+    Paper,
+    Question,
+    Response,
+    Topic,
+    Unit,
+    UnitMastery,
+    User,
+    UserTopicProgress,
+)
+from shared.enums import AttemptKind, QuestionType, TopicProgressStatus, UserRole
+from tests.api.test_exams import FakeAIClient, _app_with, exam_data, generate_paper  # noqa: F401 (fixture)
 from tests.conftest import STUDENT, _client
-
-# --------------------------------------------------------------------------- placeholders
-
-
-async def test_performance_status_requires_login(anon_client):
-    response = await anon_client.get("/api/v1/performance/status")
-    assert response.status_code == 401
-    assert response.json()["error"]["code"] == "UNAUTHORIZED"
-
-
-async def test_performance_status_placeholder(client):
-    response = await client.get("/api/v1/performance/status")
-    assert response.status_code == 200
-    assert response.json() == {"module": "performance", "status": "todo"}
-
 
 # --------------------------------------------------------------------------- grade bands
 
@@ -432,12 +435,7 @@ async def test_topic_insights_rejects_a_bad_attempt_id(client):
 async def test_insights_after_submitting_a_paper(exam_data):  # noqa: F811 (fixture from test_exams)
     """Generate + submit a paper through exams, then read the topic insights."""
     async with _client(_app_with(FakeAIClient())) as c:
-        paper = (
-            await c.post(
-                "/api/v1/papers/generate",
-                json={"topic_ids": [str(exam_data.id)], "num_questions": 6},
-            )
-        ).json()
+        paper = await generate_paper(c, {"topic_ids": [str(exam_data.id)], "num_questions": 6})
         q = paper["questions"]
         answers = [{"question_id": x["id"], "selected": "B"} for x in q[:2]]  # 2 correct
         answers += [{"question_id": x["id"], "selected": "A"} for x in q[2:5]]  # 3 wrong
@@ -463,3 +461,450 @@ async def test_insights_after_submitting_a_paper(exam_data):  # noqa: F811 (fixt
     assert (topic["percent"], topic["grade"], topic["status"]) == (40.0, "S", "weak")
     assert body["weak_topics"] == ["Test topic"]
     assert len(body["feedback"][0]["review_questions"]) == 3
+
+
+# --------------------------------------------------------------------------- unit insights (no DB)
+
+NOW = datetime(2026, 11, 6, 9, 0, tzinfo=UTC)
+
+
+def _units(*numbers: int) -> list[UnitOut]:
+    return [
+        UnitOut(id=uuid.uuid4(), number=n, title=f"Unit {n} title", topic_count=3) for n in numbers
+    ]
+
+
+def _snapshot(mastery: int, source: str = "diagnostic") -> SimpleNamespace:
+    return SimpleNamespace(mastery=mastery, source=source, created_at=NOW)
+
+
+def test_unit_insights_for_a_new_student():
+    result = service.build_unit_insights(_units(1, 2), latest={}, week_ago={})
+    assert [u.number for u in result.units] == [1, 2]
+    assert all(u.mastery is None for u in result.units)  # not assessed, never 0 %
+    assert all(u.status == TopicStatus.NOT_ATTEMPTED for u in result.units)
+    assert result.assessed_units == 0 and result.total_units == 2
+    assert result.average_mastery is None
+    assert result.strongest is None and result.weakest is None
+
+
+def test_unit_grades_use_the_shared_grade_bands():
+    units = _units(1, 2, 3)
+    latest = {units[0].id: _snapshot(75), units[1].id: _snapshot(54), units[2].id: _snapshot(20)}
+    rows = service.build_unit_insights(units, latest, week_ago={}).units
+    assert [(u.grade, u.status) for u in rows] == [
+        ("A", TopicStatus.STRONG),
+        ("S", TopicStatus.WEAK),
+        ("F", TopicStatus.VERY_WEAK),
+    ]
+    assert rows[0].source == "diagnostic" and rows[0].measured_at == NOW
+
+
+def test_weekly_change_compares_a_unit_only_with_itself():
+    units = _units(1, 2)
+    latest = {units[0].id: _snapshot(70, "exam"), units[1].id: _snapshot(40)}
+    week_ago = {units[0].id: 55}  # unit 2 was first measured this week
+    rows = service.build_unit_insights(units, latest, week_ago).units
+    assert rows[0].change_week == 15
+    assert rows[1].change_week is None
+
+
+def test_average_strongest_and_weakest_skip_units_not_assessed():
+    units = _units(1, 2, 3, 4)
+    latest = {units[0].id: _snapshot(80), units[1].id: _snapshot(40), units[3].id: _snapshot(40)}
+    result = service.build_unit_insights(units, latest, week_ago={})
+    assert result.assessed_units == 3
+    assert result.average_mastery == 53.3  # (80 + 40 + 40) / 3, unit 3 left out
+    assert result.strongest.number == 1
+    assert result.weakest.number == 2  # tie at 40: the lower unit number wins
+
+
+def test_measurements_of_units_not_in_the_syllabus_are_ignored():
+    units = _units(1)
+    latest = {units[0].id: _snapshot(60), uuid.uuid4(): _snapshot(10)}  # e.g. an outdated unit
+    result = service.build_unit_insights(units, latest, week_ago={})
+    assert result.total_units == 1 and result.assessed_units == 1
+    assert result.weakest.mastery == 60
+
+
+# --------------------------------------------------------------------------- unit insights (API)
+
+
+async def test_unit_insights_requires_login(anon_client):
+    assert (await anon_client.get("/api/v1/insights/units")).status_code == 401
+
+
+async def test_unit_insights_for_the_logged_in_student(client, monkeypatch):
+    units = _units(1, 2)
+    asked_for = []
+
+    async def get_units(session):
+        return units
+
+    async def latest_rows(session, user_id):
+        asked_for.append(user_id)
+        return {units[1].id: _snapshot(62)}
+
+    async def week_ago(session, user_id, before=None):
+        return {}
+
+    monkeypatch.setattr(syllabus_service, "get_units", get_units)
+    monkeypatch.setattr(repository, "latest_unit_mastery_rows", latest_rows)
+    monkeypatch.setattr(repository, "latest_unit_mastery", week_ago)
+
+    response = await client.get("/api/v1/insights/units")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert asked_for == [STUDENT.id]  # only the student's own data
+    assert [u["status"] for u in body["units"]] == ["not_attempted", "developing"]
+    assert body["units"][1]["mastery"] == 62
+    assert body["units"][1]["grade"] == "C"
+    assert body["weakest"]["number"] == 2
+    assert [b["grade"] for b in body["grade_bands"]] == ["A", "B", "C", "S", "F"]
+
+
+# --------------------------------------------------------------------------- unit insights (DB)
+
+
+@pytest.mark.db
+async def test_unit_insights_from_the_database(client, student_in_db, db_session):
+    unit = Unit(number=random.randint(100_000, 999_000), title="Mastery test unit")
+    db_session.add(unit)
+    await db_session.flush()
+    now = datetime.now(UTC)
+    db_session.add_all(
+        [
+            UnitMastery(
+                user_id=STUDENT.id,
+                unit_id=unit.id,
+                mastery=40,
+                source="diagnostic",
+                created_at=now - timedelta(days=9),
+            ),
+            UnitMastery(
+                user_id=STUDENT.id,
+                unit_id=unit.id,
+                mastery=65,
+                source="exam",
+                created_at=now - timedelta(hours=1),
+            ),
+        ]
+    )
+    await db_session.commit()
+    try:
+        body = (await client.get("/api/v1/insights/units")).json()
+        mine = next(u for u in body["units"] if u["unit_id"] == str(unit.id))
+        assert (mine["mastery"], mine["source"], mine["change_week"]) == (65, "exam", 25)
+        assert (mine["grade"], mine["status"]) == ("B", "good")
+    finally:
+        await db_session.execute(delete(Unit).where(Unit.id == unit.id))
+        await db_session.commit()
+
+
+# --------------------------------------------------------------------------- summary (no DB)
+
+TODAY = date(2026, 11, 6)
+
+
+def _summary(units=None, latest=None, week_ago=None, rows=None, days=None):  # type: ignore[no-untyped-def]
+    unit_insights = service.build_unit_insights(units or [], latest or {}, week_ago or {})
+    return service.build_summary(
+        unit_insights, service.analyse_answers(rows or []), days or set(), TODAY
+    )
+
+
+def test_summary_for_a_new_student():
+    s = _summary(units=_units(1, 2))
+    assert (s.overall_mastery, s.mastery_change_week) == (None, None)
+    assert (s.units_assessed, s.total_units) == (0, 2)
+    assert s.strongest_unit is None and s.weakest_unit is None
+    assert (s.mcq.attempted, s.mcq.percent, s.mcq.grade) == (0, None, None)  # never 0 %
+    assert s.attempts_completed == 0
+    assert s.topics.model_dump() == dict.fromkeys(s.topics.model_dump(), 0)
+    assert s.weak_topics == []
+    assert (s.streak_days, s.study_days_last_7, s.last_study_date) == (0, 0, None)
+
+
+def test_summary_mastery_matches_unit_insights():
+    units = _units(1, 2, 3)
+    latest = {units[0].id: _snapshot(70), units[1].id: _snapshot(40), units[2].id: _snapshot(31)}
+    week_ago = {units[0].id: 50, units[1].id: 50}  # unit 3 is new this week
+    s = _summary(units=units, latest=latest, week_ago=week_ago)
+    assert s.overall_mastery == 47.0  # (70 + 40 + 31) / 3, as in /insights/units
+    assert s.mastery_change_week == 5.0  # (+20 and -10) / 2: unit 3 has no change to count
+    assert (s.strongest_unit.number, s.weakest_unit.number) == (1, 3)
+
+
+def test_summary_mcq_score_and_topic_levels():
+    rows = Rows()
+    rows.many(GENETICS, correct=1, wrong=5)  # 16.7 % over 6: very weak (F), reliable
+    rows.many(CELLS, correct=5, wrong=0)  # 100 %: strong (A)
+    rows.many(PHYSIOLOGY, correct=2, wrong=0)  # only 2 answers: insufficient data
+    s = _summary(rows=rows.rows)
+    assert (s.mcq.correct, s.mcq.attempted) == (8, 13)
+    assert s.attempts_completed == 1
+    assert (s.topics.strong, s.topics.very_weak, s.topics.insufficient_data) == (1, 1, 1)
+    assert s.weak_topics == ["Genetics"]  # insufficient-data topics are never "weak"
+
+
+def test_summary_streak_and_study_days():
+    days = {TODAY, TODAY - timedelta(days=1), TODAY - timedelta(days=3), TODAY - timedelta(days=10)}
+    s = _summary(days=days)
+    assert s.streak_days == 2  # today + yesterday; the gap two days ago ends it
+    assert s.study_days_last_7 == 3  # today, yesterday, 3 days ago (10 days ago is too old)
+    assert s.last_study_date == TODAY
+
+
+def test_summary_streak_survives_until_the_student_studies_today():
+    s = _summary(days={TODAY - timedelta(days=1), TODAY - timedelta(days=2)})
+    assert s.streak_days == 2
+    assert s.last_study_date == TODAY - timedelta(days=1)
+
+
+# --------------------------------------------------------------------------- summary (API)
+
+
+async def test_summary_requires_login(anon_client):
+    assert (await anon_client.get("/api/v1/insights/summary")).status_code == 401
+
+
+async def test_summary_for_the_logged_in_student(client, monkeypatch):
+    units = _units(1, 2)
+    rows = Rows()
+    rows.many(CELLS, correct=4, wrong=1)
+    asked_for = []
+
+    async def get_units(session):
+        return units
+
+    async def latest_rows(session, user_id):
+        asked_for.append(user_id)
+        return {units[0].id: _snapshot(80)}
+
+    async def no_week_ago(session, user_id, before=None):
+        return {}
+
+    async def answers(session, user_id, attempt_id=None):
+        asked_for.append(user_id)
+        return rows.rows
+
+    async def study_days(session, user_id, since):
+        asked_for.append(user_id)
+        return {clock.today()}  # the app's Sri Lanka date, like the service uses
+
+    monkeypatch.setattr(syllabus_service, "get_units", get_units)
+    monkeypatch.setattr(repository, "latest_unit_mastery_rows", latest_rows)
+    monkeypatch.setattr(repository, "latest_unit_mastery", no_week_ago)
+    monkeypatch.setattr(repository, "get_mcq_answer_rows", answers)
+    monkeypatch.setattr(repository, "study_days_since", study_days)
+
+    response = await client.get("/api/v1/insights/summary")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert asked_for == [STUDENT.id] * 3  # only the student's own data
+    assert (body["overall_mastery"], body["units_assessed"], body["total_units"]) == (80.0, 1, 2)
+    assert (body["mcq"]["correct"], body["mcq"]["attempted"], body["mcq"]["percent"]) == (
+        4,
+        5,
+        80.0,
+    )
+    assert body["topics"]["strong"] == 1
+    assert (body["streak_days"], body["study_days_last_7"]) == (1, 1)
+
+
+# --------------------------------------------------------------------------- topic progress (no DB)
+
+
+def _scored(topic_id: uuid.UUID | None, correct: int, attempted: int):  # type: ignore[no-untyped-def]
+    tally = service.TopicTally(
+        topic_id=topic_id,
+        topic="T",
+        topic_number=None,
+        unit=None,
+        correct=correct,
+        attempted=attempted,
+    )
+    return service.topic_performance(tally)
+
+
+@pytest.mark.parametrize(
+    ("correct", "attempted", "status", "score", "is_weak"),
+    [
+        (5, 5, TopicProgressStatus.MASTERED, 100, False),
+        (15, 20, TopicProgressStatus.MASTERED, 75, False),  # exactly the "A" boundary
+        (14, 20, TopicProgressStatus.IN_PROGRESS, 70, False),
+        (3, 5, TopicProgressStatus.IN_PROGRESS, 60, False),
+        (1, 5, TopicProgressStatus.IN_PROGRESS, 20, True),
+        (0, 5, TopicProgressStatus.IN_PROGRESS, 0, True),
+        # Fewer than 5 answers: too little to call it mastered or weak, whatever the score.
+        (4, 4, TopicProgressStatus.IN_PROGRESS, 100, False),
+        (0, 4, TopicProgressStatus.IN_PROGRESS, 0, False),
+    ],
+)
+def test_progress_values_from_topic_score(correct, attempted, status, score, is_weak):
+    topic_id = uuid.uuid4()
+    assert service.progress_values(STUDENT.id, _scored(topic_id, correct, attempted)) == {
+        "user_id": STUDENT.id,
+        "topic_id": topic_id,
+        "status": status,
+        "score": score,
+        "is_weak": is_weak,
+    }
+
+
+def test_progress_is_not_saved_without_a_topic_or_valid_answers():
+    assert service.progress_values(STUDENT.id, _scored(None, 5, 5)) is None  # e.g. unit papers
+    assert service.progress_values(STUDENT.id, _scored(uuid.uuid4(), 0, 0)) is None
+
+
+async def test_start_topic_requires_login(anon_client):
+    response = await anon_client.post("/api/v1/topics/bio-1.1/start")
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+# --------------------------------------------------------------------------- topic progress (DB)
+
+
+async def _submit_paper(c, topic_id, selected: list[str | None]):  # type: ignore[no-untyped-def]
+    """Generate a paper with one question per entry and submit these answers ("B" is correct)."""
+    paper = await generate_paper(c, {"topic_ids": [str(topic_id)], "num_questions": len(selected)})
+    answers = [
+        {"question_id": q["id"], "selected": s}
+        for q, s in zip(paper["questions"], selected, strict=True)
+    ]
+    submitted = await c.post(
+        f"/api/v1/papers/{paper['paper_id']}/submit", json={"answers": answers, "explain": False}
+    )
+    assert submitted.status_code == 200, submitted.text
+
+
+@pytest.mark.db
+async def test_submitting_a_paper_updates_the_learn_screens(exam_data):  # noqa: F811
+    async with _client(_app_with(FakeAIClient())) as c:
+        before = (await c.get(f"/api/v1/topics/{exam_data.id}")).json()
+        await _submit_paper(c, exam_data.id, ["B", "B", "A", "A", "A", None])
+        weak = (await c.get(f"/api/v1/topics/{exam_data.id}")).json()
+        # 6 more correct: 8 of 11 valid answers over both attempts.
+        await _submit_paper(c, exam_data.id, ["B"] * 6)
+        better = (await c.get(f"/api/v1/topics/{exam_data.id}")).json()
+        insights = (await c.get("/api/v1/insights/topics")).json()
+
+    assert (before["status"], before["progressPct"], before["isWeak"]) == ("not_started", 0, False)
+    assert (weak["status"], weak["progressPct"], weak["isWeak"]) == ("in_progress", 40, True)
+    assert (better["status"], better["progressPct"], better["isWeak"]) == ("in_progress", 73, False)
+    assert insights["topics"][0]["percent"] == 72.73  # Learn and Insights use the same score
+
+
+@pytest.mark.db
+async def test_a_reliable_a_grade_masters_the_topic(exam_data):  # noqa: F811
+    async with _client(_app_with(FakeAIClient())) as c:
+        await _submit_paper(c, exam_data.id, ["B"] * 5)
+        topic = (await c.get(f"/api/v1/topics/{exam_data.id}")).json()
+    assert (topic["status"], topic["progressPct"], topic["isWeak"]) == ("mastered", 100, False)
+
+
+@pytest.mark.db
+async def test_unchanged_progress_keeps_its_updated_at(exam_data, db_session):  # noqa: F811
+    async with _client(_app_with(FakeAIClient())) as c:
+        await _submit_paper(c, exam_data.id, ["B"] * 5)
+    query = select(UserTopicProgress.updated_at).where(UserTopicProgress.topic_id == exam_data.id)
+    first = (await db_session.execute(query)).scalar_one()
+    await db_session.commit()
+
+    await service.refresh_topic_progress(db_session, STUDENT.id)
+    await db_session.commit()
+
+    assert (await db_session.execute(query)).scalar_one() == first
+
+
+@pytest.mark.db
+async def test_start_topic_then_opening_it_again(exam_data):  # noqa: F811
+    async with _client(_app_with(FakeAIClient())) as c:
+        first = await c.post(f"/api/v1/topics/{exam_data.id}/start")
+        again = await c.post(f"/api/v1/topics/{exam_data.id}/start")
+        topic = (await c.get(f"/api/v1/topics/{exam_data.id}")).json()
+    assert first.status_code == 200, first.text
+    assert first.json() == {
+        "id": str(exam_data.id),  # this test topic has no public code
+        "uuid": str(exam_data.id),
+        "status": "in_progress",
+        "progressPct": 0,
+        "isWeak": False,
+    }
+    assert again.json() == first.json()
+    assert topic["status"] == "in_progress"
+
+
+@pytest.mark.db
+async def test_start_topic_never_changes_a_score_or_mastered(exam_data):  # noqa: F811
+    async with _client(_app_with(FakeAIClient())) as c:
+        await _submit_paper(c, exam_data.id, ["B"] * 5)
+        started = await c.post(f"/api/v1/topics/{exam_data.id}/start")
+    assert (started.json()["status"], started.json()["progressPct"]) == ("mastered", 100)
+
+
+@pytest.mark.db
+async def test_start_unknown_topic(client):
+    response = await client.post("/api/v1/topics/no-such-topic/start")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "TOPIC_NOT_FOUND"
+
+
+# --------------------------------------------------------------------------- which attempts count
+
+
+@pytest.mark.db
+async def test_which_attempts_count(db_session):
+    """One answer in an attempt of each status and kind: marked attempts of every kind count
+    (the diagnostic included), unfinished and abandoned ones never do."""
+    user = User(firebase_uid=f"finished-{uuid.uuid4().hex[:12]}", role=UserRole.STUDENT)
+    unit = Unit(number=random.randint(100_000, 999_000), title="Finished attempts unit")
+    db_session.add_all([user, unit])
+    await db_session.flush()
+    topic = Topic(unit_id=unit.id, number="F.1", title="Finished attempts topic")
+    paper = Paper(title="Finished attempts paper")
+    db_session.add_all([topic, paper])
+    await db_session.flush()
+
+    cases = [
+        ("graded", AttemptKind.EXAM, True),
+        ("graded", AttemptKind.DIAGNOSTIC, True),
+        ("submitted", AttemptKind.QUIZ, True),
+        ("evaluated", AttemptKind.EXAM, True),
+        ("in_progress", AttemptKind.EXAM, False),
+        ("abandoned", AttemptKind.QUIZ, False),
+    ]
+    expected = set()
+    for status, kind, counts in cases:
+        attempt = Attempt(paper_id=paper.id, user_id=user.id, kind=kind, status=status)
+        question = Question(
+            topic_id=topic.id, question_type=QuestionType.MCQ, stem="Finished attempts question"
+        )
+        db_session.add_all([attempt, question])
+        await db_session.flush()
+        option = MCQOption(question_id=question.id, label="A", text="x", is_correct=False)
+        db_session.add(option)
+        await db_session.flush()
+        db_session.add(
+            Response(
+                attempt_id=attempt.id,
+                question_id=question.id,
+                selected_option_id=option.id,
+                is_correct=False,
+            )
+        )
+        if counts:
+            expected.add(attempt.id)
+    await db_session.commit()
+    try:
+        rows = await repository.get_mcq_answer_rows(db_session, user.id)
+        assert {r.attempt_id for r in rows} == expected
+    finally:
+        await db_session.execute(delete(Paper).where(Paper.id == paper.id))
+        await db_session.execute(
+            delete(Question).where(Question.stem == "Finished attempts question")
+        )
+        await db_session.execute(delete(User).where(User.id == user.id))
+        await db_session.execute(delete(Unit).where(Unit.id == unit.id))
+        await db_session.commit()

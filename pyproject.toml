@@ -25,6 +25,8 @@ dependencies = [
     "alembic>=1.13",
     "pgvector>=0.3",
     "httpx>=0.27",
+    # IANA time zones (Asia/Colombo) for zoneinfo. Windows and slim images have none built in.
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
@@ -32,6 +34,13 @@ dependencies = [
 api = [
     "firebase-admin>=6.5",
     "python-multipart>=0.0.9",
+    # Photos of handwritten answers are re-encoded before they are stored.
+    "pillow>=10.0",
+    # Shows the pages of the scanned government books in the Notes tab.
+    "pypdfium2>=4.30",
+    # Access tokens for Cloud Tasks (JOB_RUNNER=cloudtasks).
+    "google-auth>=2.30",
+    "requests>=2.31",
 ]
 # Internal AI service (the ONLY place that talks to AI providers)
 ai = [

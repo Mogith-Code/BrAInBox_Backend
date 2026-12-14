@@ -19,16 +19,23 @@ from sqlalchemy import text
 from api.core.config import get_settings
 from api.core.database import SessionDep
 from api.core.errors import register_error_handlers
+from api.core.rate_limit import RateLimiter, rate_limit_middleware
+from api.modules.admin.public_stats import router as public_stats_router
 from api.modules.admin.router import router as admin_router
 from api.modules.auth.router import router as auth_router
 from api.modules.community.router import router as community_router
 from api.modules.content.router import router as content_router
 from api.modules.evaluation.router import router as evaluation_router
+from api.modules.exams.router import legacy_router as exams_legacy_router
 from api.modules.exams.router import router as exams_router
+from api.modules.home.router import router as home_router
 from api.modules.jobs.router import router as jobs_router
 from api.modules.knowledge_base.router import router as knowledge_base_router
+from api.modules.learn.router import router as learn_router
+from api.modules.notifications.router import router as notifications_router
 from api.modules.performance.router import router as performance_router
 from api.modules.profiles.router import router as profiles_router
+from api.modules.profiles.router import settings_router
 from api.modules.quality.router import router as quality_router
 from api.modules.questions.router import router as questions_router
 from api.modules.quizzes.router import router as quizzes_router
@@ -36,6 +43,7 @@ from api.modules.recommendations.router import router as recommendations_router
 from api.modules.syllabus.router import router as syllabus_router
 from api.modules.visuals.router import router as visuals_router
 from shared.branding import APP_NAME, FAVICON_32_PATH, LOGO_URL, TAGLINE
+from shared.logging_setup import configure_logging
 
 API_PREFIX = "/api/v1"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -44,7 +52,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 MODULE_ROUTERS = [
     auth_router,
     profiles_router,
+    home_router,
     syllabus_router,
+    learn_router,
     content_router,
     visuals_router,
     questions_router,
@@ -56,16 +66,35 @@ MODULE_ROUTERS = [
     performance_router,
     recommendations_router,
     community_router,
+    notifications_router,
+    settings_router,
     jobs_router,
     admin_router,
+    public_stats_router,
 ]
 
 logger = logging.getLogger(__name__)
 
 
+def check_production_settings(settings: Any) -> None:
+    """Refuse to start in production with settings that are only safe on a laptop.
+
+    Every problem is listed at once (see ApiSettings.production_problems), so one failed start
+    shows everything to fix.
+    """
+    problems = settings.production_problems()
+    if problems:
+        raise RuntimeError("Unsafe production settings: " + "; ".join(problems))
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
-    logging.basicConfig(level=settings.LOG_LEVEL)
+    configure_logging(settings.LOG_LEVEL, settings.ENVIRONMENT)
+    if settings.DEV_LOGIN_ENABLED:
+        if settings.ENVIRONMENT != "dev":
+            # The dev login lets anyone in as admin; never allow it on a real server.
+            raise RuntimeError("DEV_LOGIN_ENABLED=true is only allowed with ENVIRONMENT=dev")
+        logger.warning("DEV LOGIN IS ON: 'Bearer dev-admin' is an admin (this computer only)")
 
     app = FastAPI(
         title=f"{APP_NAME} API",
@@ -82,14 +111,20 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
 
-    # --- CORS (mobile web build + admin portal)
+    # --- Per-minute limits on the auth and AI routes (api/core/rate_limit.py). Added before
+    # CORS so CORS wraps it: a 429 still carries the CORS headers the admin portal needs.
+    app.middleware("http")(rate_limit_middleware(RateLimiter()))
+
+    # --- CORS: only the origins in CORS_ORIGINS / ADMIN_ORIGINS (the admin portal).
+    # Production allows exact https origins only (ApiSettings.production_problems).
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_exact_origins(),
         allow_origin_regex=settings.cors_origin_regex(),
         allow_credentials=True,
-        allow_methods=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
     )
 
     register_error_handlers(app)
@@ -111,6 +146,9 @@ def create_app() -> FastAPI:
 
     for router in MODULE_ROUTERS:
         app.include_router(router, prefix=API_PREFIX)
+
+    # Old URLs of Udith's standalone exam app (/exam/*, no /api/v1): see exams/router.py
+    app.include_router(exams_legacy_router)
 
     _add_branded_docs(app)
     return app
@@ -149,5 +187,9 @@ def _add_branded_docs(app: FastAPI) -> None:
             redoc_favicon_url=FAVICON_32_PATH,
         )
 
+
+# Checked once when the server starts (uvicorn api.main:app), not for every test app.
+if get_settings().ENVIRONMENT == "prod":
+    check_production_settings(get_settings())
 
 app = create_app()
