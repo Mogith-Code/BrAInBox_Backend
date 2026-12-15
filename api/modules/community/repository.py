@@ -482,6 +482,29 @@ async def add_group(session: AsyncSession, group: CommunityGroup) -> None:
     await session.flush()
 
 
+async def lock_group(session: AsyncSession, group_id: uuid.UUID) -> CommunityGroup | None:
+    """The group, locked until commit: nobody can join or post in it while it is deleted."""
+    result = await session.execute(
+        select(CommunityGroup).where(CommunityGroup.id == group_id).with_for_update()
+    )
+    return result.scalar_one_or_none()
+
+
+async def group_posts(
+    session: AsyncSession, group_id: uuid.UUID
+) -> list[tuple[uuid.UUID, list[str]]]:
+    """(id, image paths) of every post in the group, also the soft-deleted ones."""
+    result = await session.execute(
+        select(Post.id, Post.image_paths).where(Post.group_id == group_id)
+    )
+    return [(post_id, list(paths or [])) for post_id, paths in result.all()]
+
+
+async def delete_group(session: AsyncSession, group_id: uuid.UUID) -> None:
+    """Hard-delete the group with its members, posts, replies and votes (FK cascade). No commit."""
+    await session.execute(delete(CommunityGroup).where(CommunityGroup.id == group_id))
+
+
 async def reports_per_day(session: AsyncSession, since: datetime) -> dict[date, int]:
     """{Sri Lanka date: post / reply reports made} - for the dashboard."""
     day = func.date(func.timezone("Asia/Colombo", ContentReport.created_at))

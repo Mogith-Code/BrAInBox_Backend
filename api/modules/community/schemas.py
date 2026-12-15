@@ -212,6 +212,7 @@ class GroupOut(BaseModel):
     members: int
     moderator_name: str | None = None  # null = no moderator yet
     is_open: bool
+    can_delete: bool  # false for General and the unit groups (the app relies on them)
 
 
 class GroupCreate(BaseModel):

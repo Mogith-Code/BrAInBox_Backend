@@ -15,6 +15,7 @@
 | `moderation_queue` | open `content_reports` (posts, replies) + visual reports (visuals module), one item per target, oldest first |
 | `resolve_report` | keep / warn / remove; closes every open report of the target; warn adds an in-app notification for the author. keep / warn show again a post / reply that was hidden (flagged) after 3 reports |
 | `list_groups`, `create_group` | study groups with member count and moderator (409 `GROUP_NAME_TAKEN`) |
+| `delete_group` | delete a group and everything in it; General and the unit groups are protected (409 `GROUP_PROTECTED`) |
 
 `posts.moderation_reason` / `moderation_score` (and the same on `replies`, migration `0006_moderation_flags`) are the
 AI moderator's label and confidence (0-1); the MODERATE_POST job will fill them.

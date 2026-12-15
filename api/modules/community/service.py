@@ -17,7 +17,7 @@ Admin side (admin/moderation_admin.py):
     (visuals module), one item per reported target, oldest first.
   * Resolve: keep (dismiss the reports) | warn (tell the author + dismiss) | remove (hide the
     post / reply / visual + resolve). Every open report of that target is closed at once.
-  * Study groups: list (members, moderator) and create.
+  * Study groups: list (members, moderator), create and delete (never General / unit groups).
 
 Rules:
   * SQL lives in `repository.py`, not here.
@@ -33,8 +33,9 @@ from datetime import date, datetime
 
 from fastapi import BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
-from api.core import clock, jobs
+from api.core import clock, jobs, storage
 from api.core.ai_client import AIClient
 from api.core.errors import AppError, ConflictError, ForbiddenError, NotFoundError
 from api.core.pagination import Page, PageParams
@@ -826,6 +827,11 @@ async def resolve_report(
 # =========================================================================== study groups
 
 
+def _can_delete(group: CommunityGroup) -> bool:
+    """General and the unit groups are part of the app (seed_dev.py makes them): they stay."""
+    return not group.is_default and group.unit_id is None
+
+
 def _group_out(group: CommunityGroup, members: int, moderator: str | None) -> GroupOut:
     return GroupOut(
         id=group.id,
@@ -833,6 +839,7 @@ def _group_out(group: CommunityGroup, members: int, moderator: str | None) -> Gr
         members=members,
         moderator_name=moderator,
         is_open=not group.is_private,
+        can_delete=_can_delete(group),
     )
 
 
@@ -864,6 +871,35 @@ async def create_group(session: AsyncSession, admin_id: uuid.UUID, req: GroupCre
     await repository.add_group(session, group)
     await session.commit()
     return _group_out(group, 0, None)
+
+
+async def delete_group(session: AsyncSession, group_id: uuid.UUID) -> dict[str, str | int]:
+    """Permanently delete a group with its members, posts, replies, votes and reports.
+    Returns {name, posts} for the audit log.
+
+    404 GROUP_NOT_FOUND · 409 GROUP_PROTECTED (General and the unit groups)."""
+    group = await repository.lock_group(session, group_id)
+    if group is None:
+        raise NotFoundError("Group not found", code="GROUP_NOT_FOUND")
+    if not _can_delete(group):
+        raise ConflictError("General and the unit groups can't be deleted", code="GROUP_PROTECTED")
+    name = group.name
+    posts = await repository.group_posts(session, group_id)
+    post_ids = [post_id for post_id, _ in posts]
+    # Reports have no FK to their target, so the cascade does not remove them.
+    reply_ids = await repository.reply_ids_of_posts(session, post_ids)
+    await repository.delete_reports_about(session, "post", post_ids)
+    await repository.delete_reports_about(session, "reply", reply_ids)
+    await repository.delete_group(session, group_id)
+    await session.commit()
+
+    # Files last: if the delete fails, the posts still have their images.
+    paths = [path for _, post_paths in posts for path in post_paths]
+    if paths:
+        failed = await run_in_threadpool(storage.delete_files, paths)
+        if failed:
+            logger.error("Group %s deleted, but %s Storage path(s) were not", group_id, failed)
+    return {"name": name, "posts": len(posts)}
 
 
 async def reports_per_day(session: AsyncSession, since: datetime) -> dict[date, int]:

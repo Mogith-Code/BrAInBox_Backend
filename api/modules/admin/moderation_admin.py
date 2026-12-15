@@ -7,6 +7,7 @@ every route in this file. (No prefix here, because study groups live under /admi
     POST /admin/moderation/reports/{id}/resolve     {action: keep | warn | remove} -> 204
     GET  /admin/community/groups                    study groups
     POST /admin/community/groups                    {name} -> the new group
+    DELETE /admin/community/groups/{id}             delete a group and everything in it -> 204
 
 Admin routes call the services of the owning modules (here `api.modules.community.service`);
 they do not have their own SQL.
@@ -75,3 +76,18 @@ async def create_group(req: GroupCreate, admin: CurrentUserDep, session: Session
     group = await community_service.create_group(session, admin.id, req)
     await admin_service.record_audit(session, admin, "group.create", "group", group.id)
     return group
+
+
+@router.delete(
+    "/community/groups/{group_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a study group and everything in it",
+)
+async def delete_group(group_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep) -> Response:
+    """Permanent: its members, posts, replies, votes and reports are deleted too.
+    Only groups with `can_delete: true`.
+
+    Errors: 404 `GROUP_NOT_FOUND` · 409 `GROUP_PROTECTED` (General and the unit groups)."""
+    deleted = await community_service.delete_group(session, group_id)
+    await admin_service.record_audit(session, admin, "group.delete", "group", group_id, deleted)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
