@@ -7,17 +7,20 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import delete, select
 
-from api.core import clock
+from api.core import clock, storage
 from shared.db.models import (
+    AuditLog,
     CommunityGroup,
     ContentReport,
     GroupMember,
     Notification,
     Post,
     Reply,
+    Unit,
     User,
     Visual,
     VisualReport,
+    Vote,
 )
 from shared.enums import ContentStatus, ModerationStatus, UserRole, VisualKind
 
@@ -100,6 +103,7 @@ def mine(items: list[dict], ids: dict) -> list[dict]:
         ("post", f"{REPORTS}/{uuid.uuid4()}/resolve", {"action": "keep"}),
         ("get", GROUPS, None),
         ("post", GROUPS, {"name": "Mod test"}),
+        ("delete", f"{GROUPS}/{uuid.uuid4()}", None),
     ],
 )
 async def test_login_and_admin_role_needed(anon_client, client, method, path, body) -> None:  # type: ignore[no-untyped-def]
@@ -278,6 +282,7 @@ async def test_groups_list_members_and_moderator(admin_client, queue) -> None:  
         "members": 1,
         "moderator_name": "Kavindu Silva",
         "is_open": True,
+        "can_delete": True,
     }
 
 
@@ -293,3 +298,82 @@ async def test_create_group_and_name_taken(admin_client, admin_in_db, clean_grou
     assert taken.json()["error"]["code"] == "GROUP_NAME_TAKEN"
     listed = [g["name"] for g in (await admin_client.get(GROUPS)).json()]
     assert "Mod test Plants" in listed
+
+
+@pytest.mark.db
+async def test_delete_group_removes_everything_in_it(  # type: ignore[no-untyped-def]
+    admin_client, queue, db_session, monkeypatch
+) -> None:
+    deleted_files: list[str] = []
+    monkeypatch.setattr(storage, "delete_files", lambda paths: deleted_files.extend(paths) or 0)
+    other = CommunityGroup(name=f"Other {TAG}", slug=f"other-{TAG}")
+    db_session.add(other)
+    await db_session.flush()
+    kept = Post(group_id=other.id, author_id=queue["author"], title="Kept", body="Stays")
+    db_session.add(kept)
+    post = await db_session.get(Post, queue["post"])
+    post.image_paths = ["posts/x/1.jpg"]
+    post.accepted_reply_id = queue["reply"]  # posts <-> replies point at each other
+    db_session.add(Vote(user_id=queue["author"], post_id=post.id, value=1))
+    db_session.add(Vote(user_id=queue["author"], reply_id=queue["reply"], value=1))
+    await db_session.commit()
+    kept_id = kept.id
+
+    response = await admin_client.delete(f"{GROUPS}/{queue['group']}")
+    again = await admin_client.delete(f"{GROUPS}/{queue['group']}")
+
+    assert response.status_code == 204
+    assert again.status_code == 404
+    assert again.json()["error"]["code"] == "GROUP_NOT_FOUND"
+    await db_session.rollback()
+    db_session.expire_all()
+    for model, where in [
+        (CommunityGroup, CommunityGroup.id == queue["group"]),
+        (GroupMember, GroupMember.group_id == queue["group"]),
+        (Post, Post.id == queue["post"]),
+        (Reply, Reply.id == queue["reply"]),
+        (Vote, Vote.user_id == queue["author"]),
+        (ContentReport, ContentReport.target_id.in_([queue["post"], queue["reply"]])),
+    ]:
+        assert (await db_session.execute(select(model.id).where(where))).all() == [], model
+    assert await db_session.get(Post, kept_id) is not None  # other groups are not touched
+    assert await db_session.get(User, queue["author"]) is not None
+    assert await db_session.get(Visual, queue["visual"]) is not None
+    assert deleted_files == ["posts/x/1.jpg"]
+    audit = (
+        await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.action == "group.delete", AuditLog.target_id == str(queue["group"])
+            )
+        )
+    ).scalar_one()
+    assert audit.details == {"name": f"Unit 6 Genetics {TAG}", "posts": 1}
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("kind", ["default", "unit"])
+async def test_general_and_unit_groups_cannot_be_deleted(  # type: ignore[no-untyped-def]
+    admin_client, queue, db_session, kind
+) -> None:
+    group = await db_session.get(CommunityGroup, queue["group"])
+    unit = None
+    if kind == "default":
+        group.is_default = True
+    else:
+        unit = Unit(number=9876, title=f"Unit {TAG}")
+        db_session.add(unit)
+        await db_session.flush()
+        group.unit_id = unit.id
+    await db_session.commit()
+    try:
+        response = await admin_client.delete(f"{GROUPS}/{queue['group']}")
+        listed = (await admin_client.get(GROUPS)).json()
+    finally:
+        if unit is not None:
+            await db_session.execute(delete(Unit).where(Unit.number == 9876))
+            await db_session.commit()
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "GROUP_PROTECTED"
+    [row] = [g for g in listed if g["id"] == str(queue["group"])]
+    assert row["can_delete"] is False

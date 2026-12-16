@@ -435,8 +435,9 @@ the filters, ignoring `status`. `avg_mastery` = average of the newest mastery pe
 |---|---|---|
 | GET | `/api/v1/admin/moderation/reports` | ✅ Open reports, **one item per reported target**, oldest first: `[{id, target_type: post\|reply\|visual, target_id, reason, details, author_handle, group_name, text, visual_title, image_url, ai_flag_label, ai_flag_score (0-1 or null), report_count, created_at}]`. `id` = the oldest open report |
 | POST | `/api/v1/admin/moderation/reports/{id}/resolve` | ✅ `{action: keep\|warn\|remove}` → 204. Closes every open report of that target. keep = dismiss · warn = in-app notification to the author + dismiss · remove = hide the post / reply (`moderation_status: removed`) or visual (`status: rejected`) |
-| GET | `/api/v1/admin/community/groups` | ✅ `[{id, name, members, moderator_name (null = none), is_open}]`, by name |
+| GET | `/api/v1/admin/community/groups` | ✅ `[{id, name, members, moderator_name (null = none), is_open, can_delete}]`, by name. `can_delete` is false for General and the unit groups |
 | POST | `/api/v1/admin/community/groups` | ✅ `{name}` (2-120 characters) → 201 the group |
+| DELETE | `/api/v1/admin/community/groups/{id}` | ✅ → 204. Permanently deletes the group with its members, posts, replies, votes and reports. Unknown → 404 `GROUP_NOT_FOUND`; General or a unit group → 409 `GROUP_PROTECTED` |
 
 ### Admin: content library (`content_admin.py`)
 
