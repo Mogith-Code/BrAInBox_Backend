@@ -209,10 +209,10 @@ README.md      owner, purpose, endpoints, tables, Jira epic, git branch
 
 | Member | Modules / folders |
 |---|---|
-| **Mogith** (22CSE0394) | auth, profiles, visuals, community, admin moderation + users, `ai_service/pipelines/visuals` + `community`, `.github/`, Docker + CI |
-| **Samni** (22CSE0391) | content, admin content, admin RAG documents, `ai_service/rag/`, `ai_service/pipelines/summarization` + `notes` |
-| **Udith** (22CSE0358) | questions, quizzes, exams, quality, recommendations, admin questions, `ai_service/pipelines/questions` + `recommendations` |
-| **Keshomigha** (22CSE0392) | syllabus, evaluation, knowledge_base, performance, admin syllabus/knowledge/analytics, `shared/db/models`, migrations, `data/`, `ai_service/pipelines/evaluation` |
+| **Mogith** | auth, profiles, visuals, community, admin moderation + users, `ai_service/pipelines/visuals` + `community`, `.github/`, Docker + CI |
+| **Samni** | content, admin content, admin RAG documents, `ai_service/rag/`, `ai_service/pipelines/summarization` + `notes` |
+| **Udith** | questions, quizzes, exams, quality, recommendations, admin questions, `ai_service/pipelines/questions` + `recommendations` |
+| **Keshomigha** | syllabus, evaluation, knowledge_base, performance, admin syllabus/knowledge/analytics, `shared/db/models`, migrations, `data/`, `ai_service/pipelines/evaluation` |
 
 Owners are enforced through [`.github/CODEOWNERS`](.github/CODEOWNERS). Search for `TODO(<your name>)` to find your work.
 
